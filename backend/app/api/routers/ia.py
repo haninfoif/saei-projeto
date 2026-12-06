@@ -1,13 +1,18 @@
+# Rotas de Inteligência Artificial. O fluxo (permissões, chamada à Groq, busca de
+# links reais) é FROZEN; as regras pedagógicas vêm do plugin ativo (HOT SPOTS).
+
 from fastapi import APIRouter, Depends, HTTPException, status
 from app.models import Usuario, UserRole
 from app.core.exceptions import PermissaoNegadaError
-from app.api.dependencies import get_current_user, get_documento_service
+from app.core.framework.contracts import NivelEnsinoPlugin
+from app.api.dependencies import get_current_user, get_documento_service, get_ia_client, get_plugin
 from app.services.documento_service import DocumentoService
 from app.services.ia.ia_client import GroqClient
-from app.core.utils.search_helper import buscar_links_detalhados_por_termos
+from app.core.utils.search_helper import buscar_links_detalhados
 from app.schemas.ia_schemas import (
     TutorAlunoRequest,
     TutorAlunoResponse,
+    IATutorAlunoInternal,
     AdaptarMaterialRequest,
     IAAdaptacaoInternal,
     AvaliarAcessibilidadeRequest,
@@ -25,26 +30,32 @@ router = APIRouter(prefix="/ia", tags=["Inteligência Artificial"])
 )
 def tutor_estudos_personalizado(
     dados: TutorAlunoRequest,
-    current_user: Usuario = Depends(get_current_user)
+    current_user: Usuario = Depends(get_current_user),
+    ia_client: GroqClient = Depends(get_ia_client),
+    plugin: NivelEnsinoPlugin = Depends(get_plugin),
 ):
     # apenas ALUNO
     if current_user.role != UserRole.ALUNO:
         raise PermissaoNegadaError("O Tutor de Estudos Personalizado é um recurso exclusivo para estudantes.")
     try:
-        ia_client = GroqClient()
-        # chama a Groq
-        resposta_ia = ia_client.gerar_tutoria_aluno(
+        # [HOT SPOT] persona e tom pedagógico do nível de ensino
+        prompt = plugin.tutor_strategy.construir_prompt(
             texto_atividade=dados.texto_atividade,
             resumo_laudo=dados.resumo_laudo or "Nenhum laudo informado.",
-            preferencias_aluno=dados.preferencias_aluno or "Nenhuma preferência informada."
+            preferencias=dados.preferencias_aluno or "Nenhuma preferência informada.",
         )
 
-        # extrai os termos_busca_duckduckgo e busca links reais no DuckDuckGo
-        links_reais = buscar_links_detalhados_por_termos(
+        # [FROZEN] chama a Groq com failover e valida o JSON
+        resposta_ia = ia_client.executar_estruturado(prompt, IATutorAlunoInternal)
+
+        # [HOT SPOT] refina os termos de busca conforme a faixa etária/nível
+        termos_refinados = plugin.search_refiner.refinar_termos(
             termos=resposta_ia.termos_busca_duckduckgo,
-            resumo_laudo=dados.resumo_laudo or "",
-            preferencias_aluno=dados.preferencias_aluno or ""
+            contexto=f"{dados.resumo_laudo or ''} {dados.preferencias_aluno or ''}",
         )
+
+        # [FROZEN] busca links reais no DuckDuckGo
+        links_reais = buscar_links_detalhados(termos_refinados)
 
         # Monta o TutorAlunoResponse
         return TutorAlunoResponse(
@@ -88,18 +99,23 @@ def tutor_estudos_por_documento(
 )
 def adaptar_material(
     dados: AdaptarMaterialRequest,
-    current_user: Usuario = Depends(get_current_user)
+    current_user: Usuario = Depends(get_current_user),
+    ia_client: GroqClient = Depends(get_ia_client),
+    plugin: NivelEnsinoPlugin = Depends(get_plugin),
 ):
     # Apenas PROFESSOR e COORDENADOR: o resultado é um guia de mediação, não um material para o aluno
     if current_user.role not in (UserRole.PROFESSOR, UserRole.COORDENADOR):
         raise PermissaoNegadaError("A adaptação de materiais é exclusiva para professores e coordenadores.")
     try:
-        ia_client = GroqClient()
-        return ia_client.adaptar_material(
+        # [HOT SPOT] diretrizes institucionais e foco do nível de ensino
+        prompt = plugin.adaptacao_strategy.construir_prompt(
             texto_material=dados.texto_material,
             tipo_documento=dados.tipo_documento,
-            resumo_laudo=dados.resumo_laudo or "Nenhum laudo informado."
+            resumo_laudo=dados.resumo_laudo or "Nenhum laudo informado.",
         )
+
+        # [FROZEN] chama a Groq com failover e valida o JSON
+        return ia_client.executar_estruturado(prompt, IAAdaptacaoInternal)
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     except RuntimeError as e:
@@ -136,15 +152,20 @@ def adaptar_material_documento(
 )
 def avaliar_acessibilidade(
     dados: AvaliarAcessibilidadeRequest,
-    current_user: Usuario = Depends(get_current_user)
+    current_user: Usuario = Depends(get_current_user),
+    ia_client: GroqClient = Depends(get_ia_client),
+    plugin: NivelEnsinoPlugin = Depends(get_plugin),
 ):
     # Permissão restrita a PROFESSOR e COORDENADOR
     if current_user.role not in (UserRole.PROFESSOR, UserRole.COORDENADOR):
         raise PermissaoNegadaError("A avaliação de acessibilidade é exclusiva para professores e coordenadores.")
-    
+
     try:
-        ia_client = GroqClient()
-        return ia_client.avaliar_acessibilidade(texto_material=dados.texto_material)
+        # [HOT SPOT] régua de avaliação (0 a 100) do nível de ensino
+        prompt = plugin.acessibilidade_rubrica.gerar_prompt_avaliacao(dados.texto_material)
+
+        # [FROZEN] chama a Groq com failover e valida o JSON
+        return ia_client.executar_estruturado(prompt, IAAcessibilidadeInternal, max_tokens=500)
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     except RuntimeError as e:

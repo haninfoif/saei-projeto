@@ -1,5 +1,6 @@
 # Gerencia os vínculos entre estudantes, professores e matérias. Garante que os três elementos existam antes de efetuar o vínculo e permite a troca de professor responsável.
 
+from app.core.framework.contracts import PreferenciasOwnershipPolicy
 from app.models import Usuario, UserRole
 from app.schemas.matricula_schemas import MatriculaCreate, MatriculaResponse, MatriculasProfessorResponse
 from app.repositories.matricula_repository import MatriculaRepository
@@ -19,14 +20,17 @@ class MatriculaService:
         matricula_repo: MatriculaRepository,
         professor_repo: ProfessorRepository,
         disciplina_repo: DisciplinaRepository,
-        aluno_repo: AlunoRepository
+        aluno_repo: AlunoRepository,
+        # --- HOT SPOT: quem pode editar as preferências depende do nível de ensino ---
+        ownership_policy: PreferenciasOwnershipPolicy,
     ):
         self.matricula_repo = matricula_repo
         self.professor_repo = professor_repo
         self.disciplina_repo = disciplina_repo
         self.aluno_repo = aluno_repo
+        self.ownership_policy = ownership_policy
 
-    # Validação de Integridade Referencial em Camada de Aplicação
+    # FROZEN SPOT: validação de integridade referencial em camada de aplicação
     def criar_matricula(self, dados: MatriculaCreate, usuario_logado: Usuario) -> MatriculaResponse:
         # Apenas a coordenação pode mexer nas matrículas
         exigir_coordenador(usuario_logado, "Apenas coordenadores podem gerenciar matrículas.")
@@ -56,7 +60,7 @@ class MatriculaService:
         )
         return MatriculaResponse.model_validate(matricula_salva)
 
-    # Confere se a matrícula existe, valida se o novo_professor_id é realmente um professor cadastrado e executa a troca.
+    # FROZEN SPOT: confere se a matrícula existe, valida o novo professor e executa a troca.
     def mudar_professor(self, matricula_id: int, novo_professor_email: str, usuario_logado: Usuario) -> MatriculaResponse:
         exigir_coordenador(usuario_logado, "Apenas coordenadores podem gerenciar matrículas.")
         
@@ -71,24 +75,20 @@ class MatriculaService:
         matricula_atualizada = self.matricula_repo.atualizar_professor(matricula, novo_professor.usuario_id)
         return MatriculaResponse.model_validate(matricula_atualizada)
 
-    #--- Restrito ao próprio aluno: grava as preferências dele de aprendizado e inclusão numa matrícula específica.
+    # FROZEN SPOT: busca, valida via Hot Spot e persiste as preferências de aprendizado.
     def atualizar_preferencias_do_aluno(
         self, matricula_id: int, preferencias: str, usuario_logado: Usuario
     ) -> MatriculaResponse:
-        # Só o papel ALUNO pode alterar preferências, e apenas o dono da matrícula
-        if usuario_logado.role != UserRole.ALUNO:
-            raise PermissaoNegadaError("Apenas o próprio aluno pode alterar suas preferências de aprendizado.")
-
         matricula = self.matricula_repo.buscar_por_id(matricula_id)
         if not matricula:
             raise RecursoNaoEncontradoError("Matrícula não encontrada.")
 
-        if matricula.aluno_id != usuario_logado.id:
-            raise PermissaoNegadaError("Apenas o aluno dono desta matrícula pode alterar suas preferências de aprendizado.")
+        # [HOT SPOT] No Ensino Médio verifica se é o próprio aluno; no Infantil, o responsável legal.
+        if not self.ownership_policy.pode_editar_preferencias(matricula, usuario_logado):
+            raise PermissaoNegadaError(self.ownership_policy.mensagem_negacao)
 
         matricula_atualizada = self.matricula_repo.atualizar_preferencias(matricula, preferencias)
         return MatriculaResponse.model_validate(matricula_atualizada)
-    #---
 
     #--- Métodos restritos à coordenação para cancelar vínculos ou emitir a lista completa de todas as matrículas cadastradas.
     def deletar_matricula(self, matricula_id: int, usuario_logado: Usuario):

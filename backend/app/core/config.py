@@ -11,4 +11,7 @@ class Settings(BaseSettings):
     algorithm: str = "HS256"
     access_token_expire_minutes: int = 30
 
+    # Plugin de nível de ensino ativo (app/plugins). Ex.: ENSINO_MEDIO.
+    saei_plugin: str = "ENSINO_MEDIO"
+
 settings = Settings() # Carregado do .env

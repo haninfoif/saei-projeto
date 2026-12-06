@@ -3,7 +3,7 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.routers import disciplinas, matricula, usuarios, aluno, coordenador, documentos, ia
+from app.api.routers import config, disciplinas, matricula, usuarios, aluno, coordenador, documentos, ia
 from app.api.exception_handlers import registrar_handlers_de_excecao
 
 # Cria o servidor web da aplicação
@@ -46,6 +46,7 @@ app.add_middleware(
 
 # Junta todas as rotas e regras criadas no projeto sob um único servidor.
 registrar_handlers_de_excecao(app)
+app.include_router(config.router)
 app.include_router(usuarios.router)
 app.include_router(aluno.router)
 app.include_router(coordenador.router)
