@@ -14,6 +14,7 @@ O núcleo do framework é **invariante** (Frozen Spots) e delega tudo o que é p
 | ---------- | ------------------------- |
 | `services/documento_service.py` | Ciclo de vida do documento: validação do vínculo, gravação em disco, persistência de metadados, extração de texto, coleta de laudos e orquestração das chamadas de IA (Template Method). |
 | `services/ia/ia_client.py` (`GroqClient`) | Conexão com a API, retry/**failover entre chave primária e reserva**, parse estrito do JSON via Pydantic (`model_validate_json`) e encapsulamento de erros em `RuntimeError`. |
+| `services/ia/ia_service.py` (`IAService`) | Fluxo único de tutoria, adaptação e Termômetro DUA: travas de acesso dirigidas pelas `FlagsNivel` do plugin + a sequência **[HOT SPOT] → [FROZEN] → [HOT SPOT] → [FROZEN]**. Routers e `DocumentoService` apenas delegam. |
 | `core/utils/search_helper.py` | Curadoria externa: consulta ao DuckDuckGo para transformar termos sugeridos pela IA em links reais (evita alucinação de URLs). |
 | `services/documento_permissions.py` + `MatriculaService` | Controle de acesso baseado em relacionamento (aluno da matrícula, docente responsável, coordenação). |
 | `MatriculaService.criar_matricula` | Fluxo de vinculação tripartite: Aprendiz + Educador + Unidade Curricular. |
@@ -24,7 +25,7 @@ Todos os contratos estão em `backend/app/core/framework/contracts.py`:
 
 | Hot Spot | Contrato | Papel |
 | -------- | -------- | ----- |
-| A | `NivelEnsinoConfig` | Vocabulário institucional, papéis e flags do nível (`/config/plugin` entrega o manifesto ao React). |
+| A | `NivelEnsinoConfig` | Vocabulário institucional, papéis e flags do nível (`/config/plugin` entrega o manifesto ao React). As flags `tutor_exclusivo_aluno`, `exige_laudo_para_tutoria` e `preferencias_editaveis_pelo_aluno` são aplicadas pelo backend (`IAService` e `MatriculaService`). |
 | B | `BaseTutorStrategy`, `BaseAdaptacaoStrategy`, `BaseResumoStrategy` | Engenharia de prompt e tom pedagógico (ludicidade x linguagem acadêmica). |
 | C | `AcessibilidadeRubricaStrategy` | Critérios e pesos do Termômetro DUA (0 a 100). |
 | D | `SearchQueryRefinerStrategy` | Modificadores de busca enviados ao DuckDuckGo. |
@@ -60,7 +61,7 @@ backend/app/
 │   └── utils/                     # pdf_extractor, search_helper, storage (Frozen)
 ├── db/ models/ repositories/ schemas/   # Frozen
 ├── services/                      # Frozen Spots (Template Methods)
-│   └── ia/ia_client.py            # GroqClient com failover (Frozen)
+│   └── ia/                        # GroqClient com failover + IAService (Frozen)
 ├── api/
 │   ├── dependencies.py            # injeção do plugin (Ponto de Configuração)
 │   └── routers/config.py          # GET /config/plugin (manifesto para o React)

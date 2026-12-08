@@ -31,6 +31,7 @@ from app.core.utils.storage import ArquivoStorage
 from app.core.utils.pdf_extractor import PDFExtractor
 from app.services.documento_permissions import DocumentoPolicy
 from app.services.ia.ia_client import GroqClient
+from app.services.ia.ia_service import IAService
 
 
 # --- Ponto de Configuração do framework ---
@@ -42,6 +43,15 @@ def get_plugin() -> NivelEnsinoPlugin:
 # Fábrica do cliente de IA (failover de chaves e parse JSON — invariante).
 def get_ia_client() -> GroqClient:
     return GroqClient()
+
+
+# Fábrica do serviço de IA (tutoria, adaptação e acessibilidade a partir de texto).
+# Injetar aqui permite trocar a Groq por um fake via app.dependency_overrides.
+def get_ia_service(
+    ia_client: GroqClient = Depends(get_ia_client),
+    plugin: NivelEnsinoPlugin = Depends(get_plugin),
+) -> IAService:
+    return IAService(ia_client=ia_client, plugin=plugin)
 
 
 # Fábrica do serviço de usuário. O FastAPI chama get_db() para pegar a conexão com o banco, instancia o UsuarioRepository e o AlunoRepository com ela, e injeta os dois no UsuarioService. Quem pedir service = Depends(get_usuario_service) na rota já recebe o serviço pronto.
@@ -95,6 +105,8 @@ def get_matricula_service(
         disciplina_repo=DisciplinaRepository(db),
         aluno_repo=AlunoRepository(db),
         ownership_policy=plugin.preferencias_policy,
+        # [FROZEN] flag exposta pelo plugin: o aluno pode editar as próprias preferências?
+        flags=plugin.config.flags,
     )
 
 # Construtor do Service de Coordenador
@@ -115,11 +127,14 @@ def get_aluno_service(db: Session = Depends(get_db)) -> AlunoService:
 def get_documento_service(
     db: Session = Depends(get_db),
     plugin: NivelEnsinoPlugin = Depends(get_plugin),
+    ia_client: GroqClient = Depends(get_ia_client),
+    ia_service: IAService = Depends(get_ia_service),
 ) -> DocumentoService:
     return DocumentoService(
         policy=DocumentoPolicy(),
         pdf_extractor=PDFExtractor(),
-        ia_client=GroqClient(),
+        ia_client=ia_client,
+        ia_service=ia_service,
         storage=ArquivoStorage(),
         documento_repo=DocumentoRepository(db),
         matricula_repo=MatriculaRepository(db),

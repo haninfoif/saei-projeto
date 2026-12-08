@@ -1,6 +1,6 @@
 # Gerencia os vínculos entre estudantes, professores e matérias. Garante que os três elementos existam antes de efetuar o vínculo e permite a troca de professor responsável.
 
-from app.core.framework.contracts import PreferenciasOwnershipPolicy
+from app.core.framework.contracts import FlagsNivel, PreferenciasOwnershipPolicy
 from app.models import Usuario, UserRole
 from app.schemas.matricula_schemas import MatriculaCreate, MatriculaResponse, MatriculasProfessorResponse
 from app.repositories.matricula_repository import MatriculaRepository
@@ -23,12 +23,15 @@ class MatriculaService:
         aluno_repo: AlunoRepository,
         # --- HOT SPOT: quem pode editar as preferências depende do nível de ensino ---
         ownership_policy: PreferenciasOwnershipPolicy,
+        # --- HOT SPOT A: flag do nível que liga/desliga a edição pelo próprio aluno ---
+        flags: FlagsNivel = FlagsNivel(),
     ):
         self.matricula_repo = matricula_repo
         self.professor_repo = professor_repo
         self.disciplina_repo = disciplina_repo
         self.aluno_repo = aluno_repo
         self.ownership_policy = ownership_policy
+        self.flags = flags
 
     # FROZEN SPOT: validação de integridade referencial em camada de aplicação
     def criar_matricula(self, dados: MatriculaCreate, usuario_logado: Usuario) -> MatriculaResponse:
@@ -82,6 +85,12 @@ class MatriculaService:
         matricula = self.matricula_repo.buscar_por_id(matricula_id)
         if not matricula:
             raise RecursoNaoEncontradoError("Matrícula não encontrada.")
+
+        # [FROZEN] Flag do plugin: níveis em que a edição é do responsável/professor
+        if usuario_logado.role == UserRole.ALUNO and not self.flags.preferencias_editaveis_pelo_aluno:
+            raise PermissaoNegadaError(
+                "As preferências de aprendizado deste nível de ensino não são editáveis pelo aluno."
+            )
 
         # [HOT SPOT] No Ensino Médio verifica se é o próprio aluno; no Infantil, o responsável legal.
         if not self.ownership_policy.pode_editar_preferencias(matricula, usuario_logado):

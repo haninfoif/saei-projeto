@@ -10,8 +10,8 @@ from pathlib import Path
 from fastapi import UploadFile
 
 from app.core.framework.contracts import NivelEnsinoPlugin
-from app.core.utils.search_helper import buscar_links_por_termos, buscar_links_detalhados
-from app.models import Usuario, Documento, TipoDocumento, UserRole
+from app.core.utils.search_helper import buscar_links_por_termos
+from app.models import Usuario, Documento, TipoDocumento
 from app.repositories.documento_repository import DocumentoRepository
 from app.repositories.matricula_repository import MatriculaRepository
 from app.schemas.documento_schemas import (
@@ -27,10 +27,10 @@ from app.core.exceptions import (
 from app.core.utils.storage import ArquivoStorage
 from app.core.utils.pdf_extractor import PDFExtractor
 from app.services.ia.ia_client import GroqClient
+from app.services.ia.ia_service import IAService
 from app.services.documento_permissions import DocumentoPolicy
 from app.schemas.ia_schemas import (
     TutorAlunoResponse,
-    IATutorAlunoInternal,
     IAAdaptacaoInternal,
     IAAcessibilidadeInternal,
 )
@@ -44,6 +44,7 @@ class DocumentoService:
         policy: DocumentoPolicy,
         pdf_extractor: PDFExtractor,
         ia_client: GroqClient,
+        ia_service: IAService,
         storage: ArquivoStorage,
         # --- HOT SPOTS: o nível de ensino plugado define prompt, rubrica e curadoria ---
         plugin: NivelEnsinoPlugin,
@@ -53,6 +54,8 @@ class DocumentoService:
         self.policy = policy
         self.pdf_extractor = pdf_extractor
         self.ia_client = ia_client
+        # Fluxos de IA com texto livre (tutoria, adaptação, acessibilidade): um único lugar
+        self.ia_service = ia_service
         self.storage = storage
         self.plugin = plugin
 
@@ -208,9 +211,8 @@ class DocumentoService:
     # FROZEN SPOT: Template Method da tutoria. O passo a passo é sempre o mesmo;
     # o plugin decide como o prompt é escrito e como os termos são refinados.
     def gerar_tutoria_documento(self, documento_id: int, usuario_logado: Usuario) -> TutorAlunoResponse:
-        # [FROZEN] apenas estudantes
-        if usuario_logado.role != UserRole.ALUNO:
-            raise PermissaoNegadaError("O Tutor de Estudos Personalizado é exclusivo para alunos.")
+        # FROZEN: a trava de acesso (exclusividade do aluno, exigência de laudo) é do
+        # IAService e vem das flags do plugin ativo — nada fica hardcoded aqui.
 
         # [FROZEN] Confere se o documento da atividade existe no banco
         documento = self.documento_repo.buscar_por_id(documento_id)
@@ -226,51 +228,25 @@ class DocumentoService:
         if not texto_atividade:
             raise ValueError("O arquivo da atividade está vazio ou é ilegível.")
 
-        # [FROZEN] Preferências salvas na matrícula
+        # [FROZEN] Preferências e laudos da matrícula (vazio = nenhum laudo anexado)
         matricula = documento.matricula
-        preferencias = (matricula.preferencias_do_aluno or "").strip() or "Nenhuma preferência específica cadastrada."
+        resumo_laudo = self._coletar_laudos_matricula(matricula.id, vazio="")
 
-        # [FROZEN] Laudos médicos anexados na mesma matrícula
-        resumo_laudo = self._coletar_laudos_matricula(
-            matricula.id,
-            vazio="Nenhum laudo médico anexado na disciplina.",
-        )
-
-        # [HOT SPOT] O nível de ensino constrói a persona/lógica do prompt de tutoria
-        prompt = self.plugin.tutor_strategy.construir_prompt(
+        # [FROZEN] Delega ao IAService: trava de acesso por flags + [HOT SPOT] prompt do
+        # plugin + chamada à IA + refino de busca + links reais.
+        return self.ia_service.executar_tutoria(
             texto_atividade=texto_atividade,
+            usuario_logado=usuario_logado,
             resumo_laudo=resumo_laudo,
-            preferencias=preferencias,
-        )
-
-        # [FROZEN] Executa na IA com failover automático de chaves
-        try:
-            dados_ia = self.ia_client.executar_estruturado(prompt, IATutorAlunoInternal)
-        except Exception as e:
-            raise RuntimeError(f"Falha ao gerar tutoria com a IA: {str(e)}")
-
-        # [HOT SPOT] Refina os termos de busca conforme a faixa etária/nível de ensino
-        termos_refinados = self.plugin.search_refiner.refinar_termos(
-            termos=dados_ia.termos_busca_duckduckgo,
-            contexto=f"{resumo_laudo} {preferencias}",
-        )
-
-        # [FROZEN] Busca links reais na web e devolve o contrato padrão
-        links_reais = buscar_links_detalhados(termos_refinados)
-
-        # Devolve o contrato completo para o front-end montar o modal do Tutor
-        return TutorAlunoResponse(
-            explicacao_pedagogica=dados_ia.explicacao_pedagogica,
-            passo_a_passo_resolucao=dados_ia.passo_a_passo_resolucao,
-            links_recomendados=links_reais
+            preferencias=matricula.preferencias_do_aluno,
+            mensagem_laudo_ausente="Nenhum laudo médico anexado na disciplina.",
+            mensagem_preferencias_ausente="Nenhuma preferência específica cadastrada.",
         )
 
     # --- 7. ADAPTAÇÃO INTELIGENTE DE MATERIAIS (VISÃO DO PROFESSOR E COORDENADOR) ---
     # FROZEN SPOT: permissão, PDF e laudos fixos; o plugin define as diretrizes e o foco.
     def gerar_adaptacao_documento(self, documento_id: int, usuario_logado: Usuario) -> IAAdaptacaoInternal:
-        # A adaptação de materiais é um guia metodológico para quem ensina: professores e coordenadores
-        if usuario_logado.role not in (UserRole.PROFESSOR, UserRole.COORDENADOR):
-            raise PermissaoNegadaError("A adaptação de materiais é exclusiva para professores e coordenadores.")
+        # FROZEN: a permissão (professor/coordenador) é validada no IAService
 
         # Confere se o documento (plano de aula ou atividade) existe no banco
         documento = self.documento_repo.buscar_por_id(documento_id)
@@ -287,20 +263,16 @@ class DocumentoService:
             raise ValueError("O arquivo do material está vazio ou é ilegível.")
 
         # Laudos médicos anexados na mesma matrícula dão contexto clínico à adaptação
-        resumo_laudo = self._coletar_laudos_matricula(
-            documento.matricula_id,
-            vazio="Nenhum laudo médico anexado nesta matrícula.",
-        )
+        resumo_laudo = self._coletar_laudos_matricula(documento.matricula_id, vazio="")
 
-        # [HOT SPOT] Instruções/diretrizes institucionais do nível de ensino
-        prompt = self.plugin.adaptacao_strategy.construir_prompt(
+        # [FROZEN] Delega ao IAService: permissão + [HOT SPOT] diretrizes + chamada à IA
+        return self.ia_service.executar_adaptacao(
             texto_material=texto_material,
             tipo_documento=documento.tipo,
+            usuario_logado=usuario_logado,
             resumo_laudo=resumo_laudo,
+            mensagem_laudo_ausente="Nenhum laudo médico anexado nesta matrícula.",
         )
-
-        # [FROZEN] Executa na IA com failover automático de chaves
-        return self.ia_client.executar_estruturado(prompt, IAAdaptacaoInternal)
 
     # --- 8. TERMÔMETRO DE ACESSIBILIDADE DUA ---
     # FROZEN SPOT: permissão, PDF e validação do JSON; o plugin define a régua (0-100).
@@ -309,8 +281,7 @@ class DocumentoService:
         Extrai o texto de um documento PDF cadastrado e executa a avaliação de acessibilidade DUA.
         Exclusivo para PROFESSOR e COORDENADOR.
         """
-        if current_user.role not in (UserRole.PROFESSOR, UserRole.COORDENADOR):
-            raise PermissaoNegadaError("A avaliação de acessibilidade é exclusiva para professores e coordenadores.")
+        # Permissão (professor/coordenador) validada no IAService.
 
         # 1. Busca o documento no banco de dados usando o repositório correto
         documento = self.documento_repo.buscar_por_id(documento_id)
@@ -326,11 +297,11 @@ class DocumentoService:
         if not texto_extraido or len(texto_extraido.strip()) < 10:
             raise ValueError("O arquivo do documento está vazio ou contém texto ilegível para análise.")
 
-        # 4. [HOT SPOT] A rubrica do nível de ensino define os pesos e critérios do termômetro
-        prompt = self.plugin.acessibilidade_rubrica.gerar_prompt_avaliacao(texto_extraido)
-
-        # 5. [FROZEN] Executa na IA com failover e valida o schema
-        return self.ia_client.executar_estruturado(prompt, IAAcessibilidadeInternal, max_tokens=500)
+        # 4. [FROZEN] Delega ao IAService: permissão + [HOT SPOT] rubrica + chamada à IA
+        return self.ia_service.executar_avaliacao_acessibilidade(
+            texto_material=texto_extraido,
+            usuario_logado=current_user,
+        )
 
     # --- Auxiliares (Frozen Spots) ---
 
